@@ -7160,10 +7160,11 @@ func (s *Service) launchCreatedAutoStartStepPrompt(state *autoStartStepPromptSta
 	launchCtx := withWorkflowStartPromptAttempt(
 		withWorkflowRequiredSessionState(state.ctx, models.TaskSessionStateCreated), workflowAttempt,
 	)
-	execution, err := s.startCreatedSessionWithComposedPrompt(
+	execution, err := s.startCreatedSessionWithComposedPromptAndLifecycleOwnership(
 		launchCtx, state.taskID, state.sessionID, state.session.AgentProfileID,
 		state.recordedPrompt, state.agentPrompt, state.promptReferenceContext,
 		true, state.planMode, true, state.initialCreatePromptPassthrough, state.attachments, state.references, false,
+		s.handoffLaunchOptions(state.ctx, state.takenMsg, false),
 	)
 	if execution == nil {
 		workflowAttempt.retire()
@@ -7194,23 +7195,61 @@ func (s *Service) launchCreatedAutoStartStepPrompt(state *autoStartStepPromptSta
 	return err
 }
 
+// A merged handoff still belongs to the queue attempt that reserved it.
+func (s *Service) handoffLaunchOptions(ctx context.Context, msg *messagequeue.QueuedMessage, lockHeld bool) startCreatedSessionOptions {
+	options := startCreatedSessionOptions{lifecycleLockHeld: lockHeld}
+	protocol, id, hash := msg.DeliverySubmission()
+	if id == "" || msg.IsDurableDelivery() {
+		return options
+	}
+	options.deliveryProtocol, options.deliverySubmissionID, options.deliveryPayloadHash = protocol, id, hash
+	options.deliveryClaimUpdater = s.queueDeliveryUpdater(msg)
+	options.onInitialPromptAdmissionFailed = func(error) {
+		s.restoreQueuedMessage(ctx, msg)
+	}
+	options.onInitialPromptAccepted = func(string) {
+		if mode, _, _ := msg.DeliverySubmission(); mode == messagequeue.DeliveryProtocolLegacy {
+			s.acknowledgeOrdinaryQueueEntry(ctx, msg.SessionID, msg)
+		}
+	}
+	return options
+}
+
+func (s *Service) autoStartPromptOptions(state *autoStartStepPromptState) promptTaskOptions {
+	options := promptTaskOptions{
+		requireNonterminalSession: true,
+		promptAlreadyComposed:     true,
+		fallbackLaunchPrompt:      state.recordedPrompt,
+		fallbackRetryPrompt:       state.dispatchPrompt,
+		promptReferenceContext:    state.promptReferenceContext,
+		beforeDispatch:            autoStartStepPromptAdmissionFromContext(state.ctx),
+		beforeProviderAdmission:   autoStartStepPromptAdmissionFromContext(state.ctx),
+		expectedSessionIdentity:   createdAutoStartSessionIdentity(state),
+		cancellationFence:         createdAutoStartCancellationFence(state),
+	}
+	msg := state.takenMsg
+	if protocol, id, hash := msg.DeliverySubmission(); id != "" && !msg.IsDurableDelivery() {
+		options.deliveryProtocol, options.deliverySubmissionID, options.deliveryPayloadHash = protocol, id, hash
+		options.deliveryClaimUpdater = s.queueDeliveryUpdater(msg)
+		// The outer fallback retains the handoff and owns restoration on failure.
+		options.disableDispatchRetry = true
+		options.afterDispatch = s.queuedMessageAfterDispatch(state.ctx, msg, false)
+	}
+	return options
+}
+
 func (s *Service) retryAutoStartStepPrompt(state *autoStartStepPromptState) error {
 	const maxRetryAttempts = 5
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
+		options := s.autoStartPromptOptions(state)
 		_, err := s.promptTask(
 			state.ctx, state.taskID, state.sessionID, state.dispatchPrompt, "",
-			state.planMode, state.attachments, false, launchOriginAutomatic, promptTaskOptions{
-				requireNonterminalSession: true,
-				promptAlreadyComposed:     true,
-				fallbackLaunchPrompt:      state.recordedPrompt,
-				fallbackRetryPrompt:       state.dispatchPrompt,
-				promptReferenceContext:    state.promptReferenceContext,
-				beforeDispatch:            autoStartStepPromptAdmissionFromContext(state.ctx),
-				beforeProviderAdmission:   autoStartStepPromptAdmissionFromContext(state.ctx),
-				expectedSessionIdentity:   createdAutoStartSessionIdentity(state),
-				cancellationFence:         createdAutoStartCancellationFence(state),
-			},
-		)
+			state.planMode, state.attachments, false, launchOriginAutomatic, options)
+		var accepted *acceptedPromptDispatchError
+		if options.deliveryClaimUpdater != nil && (err == nil || errors.As(err, &accepted)) {
+			s.acknowledgeOrdinaryQueueEntry(state.ctx, state.sessionID, state.takenMsg)
+			return err
+		}
 		stop, result := s.handleAutoStartPromptAttemptError(state, err)
 		if stop {
 			return result
@@ -7249,6 +7288,12 @@ func (s *Service) handleAutoStartPromptAttemptError(
 		s.requeueAutoStartStepMessage(state)
 		return true, err
 	}
+	if _, id, _ := state.takenMsg.DeliverySubmission(); id != "" && !state.takenMsg.IsDurableDelivery() {
+		refusal, seamRefused := isSeam3Refusal(err)
+		if IsMessageTurnCapacityRefusal(err) || (seamRefused && !refusal.deferred) {
+			return true, s.deferHandoffForCapacity(state)
+		}
+	}
 	if isFixedProfileSuspendedError(err) {
 		return true, s.queueOrRestoreAutoStartPrompt(state)
 	}
@@ -7285,6 +7330,30 @@ func (s *Service) handleAutoStartPromptAttemptError(
 		return true, s.queueOrRestoreAutoStartPrompt(state)
 	}
 	return false, err
+}
+
+// Restore the merged input at the reserved FIFO position. The queue owns
+// retry so there must be no independent prompt replay for this attempt.
+func (s *Service) deferHandoffForCapacity(state *autoStartStepPromptState) error {
+	msg := *state.takenMsg
+	msg.Content, msg.PlanMode, msg.QueuedBy = state.prompt, state.planMode, messagequeue.QueuedByWorkflow
+	msg.Attachments = toQueuedAttachments(state.attachments)
+	meta, err := autoStartQueueMetadata(state.queueCtx, state.taskID, state.sessionID, state.planMode,
+		state.origin, state.userMessageRecorded, state.references, state.handoffForQueue)
+	if err != nil {
+		s.requeueAutoStartStepMessage(state)
+		return err
+	}
+	msg.Metadata = meta
+	ctx := context.WithoutCancel(state.queueCtx)
+	if err := s.retryQueuedRecoveryMutation(ctx, func(ctx context.Context) error {
+		_, err := s.messageQueue.RestoreMessage(ctx, &msg)
+		return err
+	}); err != nil {
+		return err
+	}
+	s.RegisterMessageCapacityWait(ctx, msg.TaskID, msg.SessionID, msg.ID)
+	return nil
 }
 
 func (s *Service) queueOrRestoreAutoStartPrompt(state *autoStartStepPromptState) error {
@@ -7390,12 +7459,12 @@ func (s *Service) fallbackFreshLaunchOnMissingExecutionWithLifecycleOwnership(
 			launchCtx, taskID, sessionID, fresh.AgentProfileID,
 			prompt, retryPrompt, promptReferenceContext,
 			true, planMode, true, initialCreatePromptPassthrough, attachments, references,
-			promptReferencesPrepared, lifecycleLockHeld,
+			promptReferencesPrepared, s.handoffLaunchOptions(ctx, takenMsg, lifecycleLockHeld),
 		)
 	} else {
-		_, launchErr = s.startCreatedSessionWithLifecycleOwnership(
+		_, launchErr = s.startCreatedSession(
 			launchCtx, taskID, sessionID, fresh.AgentProfileID,
-			prompt, true, planMode, true, attachments, references, promptReferenceContext, lifecycleLockHeld,
+			prompt, true, planMode, true, attachments, references, promptReferenceContext, s.handoffLaunchOptions(ctx, takenMsg, lifecycleLockHeld),
 		)
 	}
 	if launchErr != nil {
@@ -7405,22 +7474,6 @@ func (s *Service) fallbackFreshLaunchOnMissingExecutionWithLifecycleOwnership(
 		return launchErr
 	}
 	return nil
-}
-
-func (s *Service) startCreatedSessionWithLifecycleOwnership(
-	ctx context.Context,
-	taskID, sessionID, agentProfileID, prompt string,
-	skipMessageRecord, planMode, autoStart bool,
-	attachments []v1.MessageAttachment,
-	references []v1.EntityReference,
-	promptReferenceContext string,
-	lifecycleLockHeld bool,
-) (*executor.TaskExecution, error) {
-	return s.startCreatedSession(
-		ctx, taskID, sessionID, agentProfileID, prompt,
-		skipMessageRecord, planMode, autoStart, attachments, references, promptReferenceContext,
-		startCreatedSessionOptions{lifecycleLockHeld: lifecycleLockHeld},
-	)
 }
 
 func (s *Service) resetSessionForFreshFallback(
@@ -7690,6 +7743,26 @@ func (s *Service) persistAutoStartPromptAtWorkflowEntry(
 	)
 }
 
+func autoStartQueueMetadata(
+	ctx context.Context, taskID, sessionID string, planMode bool, origin workflowMessageOrigin,
+	userMessageRecorded bool, references []v1.EntityReference, handoffText string,
+) (map[string]interface{}, error) {
+	meta := workflowMessageMetadata(planMode, origin, references)
+	if err := retainBuiltinIntent(ctx, taskID, sessionID, meta); err != nil {
+		return nil, err
+	}
+	if initialCreatePromptPassthroughQueueFromContext(ctx) {
+		meta[metaKeyInitialCreatePromptPassthrough] = true
+	}
+	if userMessageRecorded {
+		meta[metaKeyUserMessageRecorded] = true
+	}
+	if handoffText != "" {
+		meta[messagequeue.MetadataStepHandoff] = handoffText
+	}
+	return meta, nil
+}
+
 func (s *Service) persistAutoStartPromptWithAdmission(
 	ctx context.Context,
 	taskID, sessionID, prompt string,
@@ -7707,18 +7780,9 @@ func (s *Service) persistAutoStartPromptWithAdmission(
 	if s.messageQueue == nil {
 		return nil, fmt.Errorf("message queue is not configured")
 	}
-	meta := workflowMessageMetadata(planMode, origin, references)
-	if err := retainBuiltinIntent(ctx, taskID, sessionID, meta); err != nil {
+	meta, err := autoStartQueueMetadata(ctx, taskID, sessionID, planMode, origin, userMessageRecorded, references, handoffText)
+	if err != nil {
 		return nil, err
-	}
-	if initialCreatePromptPassthroughQueueFromContext(ctx) {
-		meta[metaKeyInitialCreatePromptPassthrough] = true
-	}
-	if userMessageRecorded {
-		meta[metaKeyUserMessageRecorded] = true
-	}
-	if handoffText != "" {
-		meta[messagequeue.MetadataStepHandoff] = handoffText
 	}
 	if dispatchInputPresent != nil {
 		meta[metaKeyWorkflowDispatchInputPresent] = *dispatchInputPresent
@@ -7730,7 +7794,6 @@ func (s *Service) persistAutoStartPromptWithAdmission(
 		meta[metaKeyWorkflowStartPromptEntry] = workflowStartPromptEntryMetadataValue(*entry)
 	}
 	var queued *messagequeue.QueuedMessage
-	var err error
 	if identity != nil && entry != nil {
 		queued, err = s.messageQueue.QueueMessageWithMetadataForSessionAtWorkflowEntry(
 			ctx, *identity, *entry, prompt, "", messagequeue.QueuedByWorkflow,
